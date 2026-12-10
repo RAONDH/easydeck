@@ -38,7 +38,8 @@
 ## 빌드 / 실행
 
 ```bash
-./build.sh            # build/EasyDeck.app 생성
+./test.sh             # 자동 점검만 (실제 설정은 건드리지 않음)
+./build.sh            # 점검 통과 후 build/EasyDeck.app 생성
 open build/EasyDeck.app
 ./build.sh install    # /Applications 에 설치 후 실행
 ```

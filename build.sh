@@ -4,6 +4,13 @@
 set -e
 cd "$(dirname "$0")"
 
+# 먼저 자동 점검: 하나라도 실패하면 앱을 만들지 않음 (급할 때만 SKIP_TESTS=1 ./build.sh)
+if [ -z "$SKIP_TESTS" ]; then
+  ./test.sh || { echo "❌ 점검 실패 – 빌드하지 않습니다"; exit 1; }
+else
+  echo "⚠️  SKIP_TESTS=1: 점검을 건너뜀"
+fi
+
 APP=build/EasyDeck.app
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"

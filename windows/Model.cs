@@ -40,6 +40,15 @@ namespace EasyDeck
         }
     }
 
+    /// 프로필 값의 허용 범위 (가져온·직접 고친 프로필의 아주 큰 값으로 메모리 부족·그리기 오류가 나지 않게, 맥과 같게)
+    static class Limits
+    {
+        public const int MaxGrid = 200;          // 페이지 칸 수·위젯 크기 (가로 한 줄 배치로 커질 수 있음)
+        public const int MaxPos = 1000;          // 위젯 위치
+        public const double MaxDuration = 604800; // 타이머 최대 7일
+        public static int Clamp(int v, int lo, int hi) => v < lo ? lo : v > hi ? hi : v;
+    }
+
     class Widget
     {
         public string id = NewId();
@@ -76,21 +85,21 @@ namespace EasyDeck
             {
                 id = Json.S(d, "id", NewId()),
                 kind = KindInfo.Parse(Json.S(d, "kind", "button")),
-                x = Math.Max(0, Json.I(d, "x", 0)),
-                y = Math.Max(0, Json.I(d, "y", 0)),
-                w = Math.Max(1, Json.I(d, "w", 1)),
-                h = Math.Max(1, Json.I(d, "h", 1)),
+                x = Limits.Clamp(Json.I(d, "x", 0), 0, Limits.MaxPos),
+                y = Limits.Clamp(Json.I(d, "y", 0), 0, Limits.MaxPos),
+                w = Limits.Clamp(Json.I(d, "w", 1), 1, Limits.MaxGrid),
+                h = Limits.Clamp(Json.I(d, "h", 1), 1, Limits.MaxGrid),
                 label = Json.S(d, "label", ""),
                 icon = Json.S(d, "icon", ""),
                 color = Json.S(d, "color", "#2C313C"),
                 textColor = Json.S(d, "textColor", "#FFFFFF"),
                 hotkey = Json.S(d, "hotkey", ""),
                 isOn = Json.B(d, "isOn", false),
-                value = Json.N(d, "value", 50),
+                value = Math.Max(0, Math.Min(100, Json.N(d, "value", 50))),
                 bind = Json.S(d, "bind", ""),
                 infinite = Json.B(d, "infinite", true),
                 vertical = Json.B(d, "vertical", false),
-                duration = Json.N(d, "duration", 300),
+                duration = Math.Max(1, Math.Min(Limits.MaxDuration, Json.N(d, "duration", 300))),
             };
             if (d.TryGetValue("actions", out var a) && a is Dictionary<string, object> ad)
                 foreach (var kv in ad)
@@ -159,8 +168,8 @@ namespace EasyDeck
             {
                 id = Json.S(d, "id", Widget.NewId()),
                 name = Json.S(d, "name", "페이지"),
-                cols = Math.Max(1, Json.I(d, "cols", 5)),
-                rows = Math.Max(1, Json.I(d, "rows", 3)),
+                cols = Limits.Clamp(Json.I(d, "cols", 5), 1, Limits.MaxGrid),
+                rows = Limits.Clamp(Json.I(d, "rows", 3), 1, Limits.MaxGrid),
             };
             foreach (var o in Json.L(d, "widgets"))
                 if (o is Dictionary<string, object> wd) p.widgets.Add(Widget.FromJson(wd));
@@ -425,11 +434,11 @@ namespace EasyDeck
                 }
                 catch (Exception e)
                 {
-                    var bad = Path.Combine(dir, "profile.broken-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".json");
-                    try { File.Copy(FilePath, bad, true); } catch { }
-                    Log.Write("profile.json 읽기 실패, 기본값 사용 (원본은 " + Path.GetFileName(bad) + "로 보관): " + e.Message);
+                    var bad = BrokenCopy();
+                    Log.Write("profile.json 읽기 실패, 기본값 사용 (원본은 " + (bad ?? "보관 실패") + "): " + e.Message);
                     P = Profile.MakeDefault();
-                    SaveNow();
+                    if (bad != null) SaveNow();
+                    else lastWritten = Json.Write(P.ToJson());   // 보관하지 못했으면(잠김 등) 원본을 덮어쓰지 않음
                 }
             }
             else
@@ -499,13 +508,15 @@ namespace EasyDeck
             saveTimer.Start();
         }
 
+        /// 마지막 저장이 실패했는지 (자체 점검용)
+        public static bool LastSaveFailed { get; private set; }
+
         public static void SaveNow()
         {
             saveTimer?.Stop();
             if (FilePath == null) return;
             var text = Json.Write(P.ToJson());
             if (text == lastWritten) return;
-            lastWritten = text;
             try
             {
                 var tmp = FilePath + ".tmp";
@@ -516,8 +527,25 @@ namespace EasyDeck
                     catch { File.Copy(tmp, FilePath, true); File.Delete(tmp); }
                 }
                 else File.Move(tmp, FilePath);
+                // 실제로 쓴 뒤에만 '저장함'으로 기록: 실패하면 다음 변경·종료 때 다시 저장함
+                lastWritten = text;
+                LastSaveFailed = false;
             }
-            catch (Exception e) { Log.Write("저장 실패: " + e.Message); }
+            catch (Exception e) { LastSaveFailed = true; Log.Write("저장 실패: " + e.Message); }
+        }
+
+        /// 깨진 profile.json 을 profile.broken-<시각>.json 으로 복사하고 그 이름을 돌려줌 (실패하면 null)
+        public static string BrokenCopy()
+        {
+            try
+            {
+                var stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
+                var name = "profile.broken-" + stamp + ".json";
+                for (int n = 2; File.Exists(Path.Combine(Dir, name)); n++) name = "profile.broken-" + stamp + "-" + n + ".json";
+                File.Copy(FilePath, Path.Combine(Dir, name), false);
+                return name;
+            }
+            catch { return null; }
         }
 
         /// 메모장 등으로 profile.json을 고치면 자동으로 다시 읽음
@@ -538,7 +566,7 @@ namespace EasyDeck
             catch (Exception e) { Log.Write("파일 감시 실패: " + e.Message); }
         }
 
-        static void ReloadFromDisk()
+        public static void ReloadFromDisk()
         {
             string text;
             try { text = File.ReadAllText(FilePath, Encoding.UTF8); }
@@ -555,8 +583,10 @@ namespace EasyDeck
             }
             catch (Exception e)
             {
-                Log.Write("profile.json 형식 오류: " + e.Message);
-                Toast.Say("profile.json 형식 오류 – 로그를 확인하세요");
+                // 곧 프로그램이 저장하면서 덮어쓰므로, 고치던 파일을 따로 보관
+                var bad = BrokenCopy();
+                Log.Write("profile.json 형식 오류 (고치던 파일은 " + (bad ?? "보관 실패") + "): " + e.Message);
+                Toast.Say("profile.json 형식 오류 – 고치던 파일은 " + (bad ?? "보관하지 못함") + "에 보관했습니다");
             }
         }
     }

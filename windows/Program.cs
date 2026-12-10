@@ -324,6 +324,64 @@ namespace EasyDeck
                 var text = File.ReadAllText(Store.FilePath, Encoding.UTF8);
                 var p = Profile.FromJson(Json.Parse(text));
                 Check(p.pages.Count == 2, "profile.json 저장·다시 읽기");
+
+                // 버그: 저장에 실패해도 '저장함'으로 기록해서, 다음 저장·종료 때 다시 저장하지 않아 바뀐 내용을 잃었음
+                Store.P.pages[0].name = "저장 실패 시험";
+                File.SetAttributes(Store.FilePath, FileAttributes.ReadOnly);
+                Store.SaveNow();
+                bool failed = Store.LastSaveFailed;
+                File.SetAttributes(Store.FilePath, FileAttributes.Normal);
+                Store.SaveNow();
+                var again = File.ReadAllText(Store.FilePath, Encoding.UTF8);
+                Check(failed && !Store.LastSaveFailed && again.Contains("저장 실패 시험"), "저장 실패 뒤 다음 저장에서 다시 씀");
+
+                // 버그: 직접 고치다 형식이 깨진 profile.json 이 다음 저장 때 백업 없이 덮어써졌음
+                var brokenText = "{ \"pages\": [ 쉼표 빠짐 ";
+                File.WriteAllText(Store.FilePath, brokenText, new UTF8Encoding(false));
+                Store.ReloadFromDisk();
+                bool kept = Directory.GetFiles(Store.Dir, "profile.broken-*.json").Any(f => File.ReadAllText(f, Encoding.UTF8) == brokenText);
+                Check(kept, "형식이 깨진 profile.json 은 덮어쓰기 전에 따로 보관");
+                Store.SaveNow();
+            });
+
+            Try("가져온·고친 프로필 검사", () =>
+            {
+                // 버그: [ 를 수만 개 겹친 파일이면 스택이 넘쳐 프로그램이 꺼지고 다시 켜도 계속 꺼졌음
+                bool deep = false;
+                try { Json.Parse(new string('[', 100000)); } catch (FormatException) { deep = true; }
+                Check(deep, "아주 깊게 겹친 JSON은 FormatException (꺼지지 않음)");
+                Check(Json.Parse(new string('[', 30) + new string(']', 30)) is List<object>, "적당히 겹친 JSON은 읽음");
+                Func<string, bool> fmtErr = j => { try { Json.Parse(j); return false; } catch (FormatException) { return true; } };
+                Check(fmtErr("[\"\\u-001\"]") && fmtErr("[\"\\u0x41\"]") && fmtErr("[1e999]") && fmtErr("[\"끝나지 않음"),
+                      "잘못된 \\u·너무 큰 숫자·끝나지 않은 글자는 FormatException");
+                Check((string)((List<object>)Json.Parse("[\"\\uD55C\\uAE00\"]"))[0] == "한글", "\\u 한글 읽기");
+
+                // 버그: 아주 큰 cols·w·duration 값으로 메모리 부족·그리기 오류가 났음
+                var wild = "{\"settings\":{\"cellSize\":0},\"pages\":[{\"cols\":50000,\"rows\":0,\"widgets\":[{\"w\":1e12,\"h\":-1,\"x\":-5,\"y\":1e300,\"duration\":1e300,\"value\":500}]}]}";
+                var wp = Profile.FromJson(Json.Parse(wild));
+                var ww = wp.pages[0].widgets[0];
+                Check(wp.pages[0].cols == 200 && wp.pages[0].rows == 1, "페이지 칸 수를 1~200으로");
+                Check(ww.w == 200 && ww.h == 1 && ww.x == 0 && ww.y == 1000 && ww.duration == 604800 && ww.value == 100,
+                      "위젯 크기·위치·시간·값을 범위 안으로");
+
+                // 버그: 가져오기 확인 창에 전역 단축키가 나오지 않아, 'enter' 같은 키를 몰래 가로챌 수 있었음
+                var ip = new Profile();
+                var ipg = new Page("가", 3, 1);
+                var hw = new Widget { label = "몰래" , hotkey = "enter" };
+                hw.actions["tap"] = "volume +1";
+                ipg.widgets.Add(hw);
+                ip.pages.Add(ipg);
+                var dl = new List<string>(); var il = new List<string>(); var hl = new List<string>();
+                ImportCheck.Collect(ip, dl, il, hl);
+                Check(hl.Count == 1 && hl[0].Contains("enter") && dl.Count == 0, "가져오기 확인: 전역 단축키도 보여 줌");
+                ip.settings.hotkey = "space";
+                hl.Clear(); ImportCheck.Collect(ip, dl, il, hl);
+                Check(hl.Count == 2, "가져오기 확인: 덱 단축키를 바꾼 것도 보여 줌");
+
+                // 버그: 웹 주소 속 %USERNAME% 같은 환경 변수를 펼쳐 컴퓨터 정보를 밖으로 보냈음
+                Check(ActionRunner.LooksLikeUri("https://a.com/?u=%USERNAME%") && ActionRunner.LooksLikeUri("mailto:a@b.c")
+                      && !ActionRunner.LooksLikeUri(@"C:\Users\a") && !ActionRunner.LooksLikeUri(@"%USERPROFILE%\a.txt")
+                      && !ActionRunner.LooksLikeUri("file:///C:/a"), "열기: 웹 주소에는 환경 변수를 펼치지 않음");
             });
 
             report.AppendLine(fails == 0 ? "모두 통과" : "실패 " + fails + "개");
