@@ -218,12 +218,23 @@ namespace EasyDeck
 
         static readonly string[] scriptExts = { ".exe", ".bat", ".cmd", ".lnk", ".msc", ".com", ".url", ".ps1", ".vbs" };
 
+        /// "https://…", "mailto:…", "shell:…" 처럼 주소 형식인지 (C:\… 같은 드라이브 문자는 제외)
+        public static bool LooksLikeUri(string t)
+        {
+            int c = t.IndexOf(':');
+            if (c < 2) return false;
+            for (int k = 0; k < c; k++)
+                if (!(char.IsLetterOrDigit(t[k]) || t[k] == '+' || t[k] == '-' || t[k] == '.')) return false;
+            return !t.StartsWith("file:", StringComparison.OrdinalIgnoreCase);
+        }
+
         public static void Open(string target)
         {
             var t = target.Trim().Trim('"');
             if (t.Length == 0) throw new Exception("열 대상이 비어 있습니다");
             if (t.StartsWith("~")) t = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) + t.Substring(1);
-            t = Environment.ExpandEnvironmentVariables(t);
+            // %USERNAME% 같은 환경 변수는 파일 경로에서만 펼침 (웹 주소에 펼치면 컴퓨터 정보가 밖으로 나감)
+            if (!LooksLikeUri(t)) t = Environment.ExpandEnvironmentVariables(t);
             if (t.StartsWith("file:", StringComparison.OrdinalIgnoreCase))
             {
                 t = t.Substring(5);
@@ -573,12 +584,17 @@ namespace EasyDeck
     static class ImportCheck
     {
         /// 키 입력·열기·명령 실행이 들어 있으면 전부 보여 주고 확인을 받음
-        public static bool Confirm(IWin32Window owner, Profile p)
+        /// 확인 창에 보일 목록: 명령 실행(danger), 키 입력·웹 주소(input), 전역 단축키(hotkeys)
+        public static void Collect(Profile p, List<string> danger, List<string> input, List<string> hotkeys)
         {
-            var danger = new List<string>();
-            var input = new List<string>();
+            var defHotkey = new Settings().hotkey;
+            if (!string.IsNullOrWhiteSpace(p.settings.hotkey) && !p.settings.hotkey.Equals(defHotkey, StringComparison.OrdinalIgnoreCase))
+                hotkeys.Add("덱 보이기/숨기기 — " + Clean(p.settings.hotkey));
             foreach (var page in p.pages)
                 foreach (var w in page.widgets)
+                {
+                    if (!string.IsNullOrWhiteSpace(w.hotkey))
+                        hotkeys.Add("[" + Clean(page.name) + "] " + Clean(w.label) + " — " + Clean(w.hotkey));
                     foreach (var kv in w.actions)
                         foreach (var raw in (kv.Value ?? "").Split('\n'))
                         {
@@ -589,7 +605,16 @@ namespace EasyDeck
                             var item = "[" + Clean(page.name) + "] " + Clean(w.label) + " — " + Clean(line);
                             (r == ActionRunner.Risk.RunsCode ? danger : input).Add(item);
                         }
-            if (danger.Count == 0 && input.Count == 0) return true;
+                }
+        }
+
+        public static bool Confirm(IWin32Window owner, Profile p)
+        {
+            var danger = new List<string>();
+            var input = new List<string>();
+            var hotkeys = new List<string>();
+            Collect(p, danger, input, hotkeys);
+            if (danger.Count == 0 && input.Count == 0 && hotkeys.Count == 0) return true;
 
             var sb = new StringBuilder();
             if (danger.Count > 0)
@@ -602,6 +627,12 @@ namespace EasyDeck
             {
                 sb.AppendLine("⌨ 키 입력·웹 주소 열기 (명령 실행에 쓰일 수 있음) — " + input.Count + "개");
                 foreach (var d in input) sb.AppendLine("   " + d);
+                sb.AppendLine();
+            }
+            if (hotkeys.Count > 0)
+            {
+                sb.AppendLine("⌨ 전역 단축키 (다른 프로그램에서 이 키를 누르면 동작이 실행됨) — " + hotkeys.Count + "개");
+                foreach (var d in hotkeys) sb.AppendLine("   " + d);
             }
 
             using (var f = new Form

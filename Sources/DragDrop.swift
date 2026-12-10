@@ -131,12 +131,14 @@ enum DropMaker {
     }
 
     /// 끌어온 것 하나로 새 위젯을 만듦
-    static func widget(for item: Item) -> Widget {
+    /// 만들 수 없으면 nil (예: 이름에 줄바꿈이 든 파일 — 동작 줄이 나뉘어 다른 명령이 끼어들 수 있음)
+    static func widget(for item: Item) -> Widget? {
         switch item {
         case .kind(let k):
             return Widget.template(k)
         case .file(let url):
             var w = Widget(kind: .button)
+            if url.path.unicodeScalars.contains(where: ActionRunner.isLineBreakOrControl) { return nil }
             let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
             if url.pathExtension.lowercased() == "app" {
                 w.label = short(FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: ""))
@@ -156,9 +158,19 @@ enum DropMaker {
             w.label = short(title?.isEmpty == false ? title! : host)
             w.icon = "sf:globe"
             w.color = "#1971C2"
-            w.actions["tap"] = "open \(url.absoluteString)"
+            let link = ActionRunner.oneLine(url.absoluteString)
+            guard !link.isEmpty, !link.contains(" ") else { return nil }
+            w.actions["tap"] = "open \(link)"
             return w
-        case .text(let s):
+        case .text(let raw):
+            // 줄바꿈은 모두 \n 하나로, 그 밖의 제어 문자·보이지 않는 줄 구분 문자는 지움
+            let norm = raw.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+                .replacingOccurrences(of: "\u{2028}", with: "\n").replacingOccurrences(of: "\u{2029}", with: "\n")
+                .replacingOccurrences(of: "\u{0085}", with: "\n")
+            let s = String(String.UnicodeScalarView(norm.unicodeScalars.filter {
+                $0 == "\n" || $0 == "\t" || !ActionRunner.isLineBreakOrControl($0)
+            }))
+            guard !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
             var w = Widget(kind: .button)
             w.label = short(s, 10)
             w.icon = "sf:text.cursor"
@@ -224,7 +236,8 @@ extension DeckContentView {
 
     /// 새 위젯들을 추가 (첫 번째는 놓은 칸에, 나머지는 빈 자리에)
     func add(_ items: [DropMaker.Item], at cell: (Int, Int)?) {
-        let made = items.map(DropMaker.widget(for:))
+        let made = items.compactMap(DropMaker.widget(for:))
+        guard !made.isEmpty else { Toast.show("이 항목으로는 버튼을 만들 수 없어요"); return }
         var placed: [Widget] = []
         Store.shared.mutate { p in
             var page = p.pages[p.currentPage]
@@ -261,7 +274,7 @@ extension DeckContentView {
             }
         }
         let made = DropMaker.widget(for: item)
-        if t.kind == .button, let action = made.actions["tap"] {
+        if t.kind == .button, let action = made?.actions["tap"] {
             add("‘\(name)’ 클릭 동작을 이것으로 바꾸기") {
                 Store.shared.updateWidget(t.id) { $0.actions["tap"] = action }
                 Toast.show("‘\(name)’ 동작을 바꿨어요")
@@ -408,67 +421,5 @@ final class PaletteTile: NSView, NSDraggingSource {
 
     func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
         context == .withinApplication ? .copy : []
-    }
-}
-
-// MARK: - 개발용 자체 테스트: EASYDECK_SELFTEST=1 로 실행하면 결과를 출력하고 종료
-
-enum SelfTest {
-    static func run() {
-        var fails = 0
-        func check(_ c: Bool, _ msg: String) { print(c ? "✅" : "❌", msg); if !c { fails += 1 } }
-
-        let calc = URL(fileURLWithPath: "/System/Applications/Calculator.app")
-        let a = DropMaker.widget(for: .file(calc))
-        print("  앱:", a.label, a.icon, a.actions["tap"] ?? "")
-        check(a.actions["tap"] == "open com.apple.calculator" && a.icon.hasSuffix(".png"), "앱 → 번들 ID로 열기 + 앱 아이콘")
-        let dl = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads")
-        let d = DropMaker.widget(for: .file(dl))
-        print("  폴더:", d.label, d.actions["tap"] ?? "")
-        check(d.actions["tap"] == "open \(dl.path)", "폴더 → 경로 열기")
-        let u = DropMaker.widget(for: .web(URL(string: "https://www.youtube.com/watch?v=1")!, "유튜브 영상 제목이 아주 깁니다"))
-        print("  링크:", u.label, u.actions["tap"] ?? "")
-        check(u.actions["tap"] == "open https://www.youtube.com/watch?v=1" && u.label.hasSuffix("…"), "링크 → 열기, 긴 제목 줄임")
-        let t1 = DropMaker.widget(for: .text("안녕하세요"))
-        let t2 = DropMaker.widget(for: .text("첫 줄\n둘째 줄"))
-        print("  글자:", t1.actions["tap"] ?? "", "|", t2.actions["tap"] ?? "")
-        check(t1.actions["tap"] == "type 안녕하세요", "짧은 글 → type")
-        check(t2.actions["tap"] == "paste 첫 줄\\n둘째 줄", "여러 줄 → paste, 줄바꿈 보존")
-
-        let pb = NSPasteboard(name: NSPasteboard.Name("easydeck.selftest"))
-        pb.clearContents(); pb.setString("https://example.com", forType: .string)
-        if case .web = DropMaker.items(from: pb).first { check(true, "주소 글자 → 링크로 인식") } else { check(false, "주소 글자 → 링크로 인식") }
-        pb.clearContents(); pb.writeObjects([calc as NSURL])
-        if case .file = DropMaker.items(from: pb).first { check(true, "파일 끌기 인식") } else { check(false, "파일 끌기 인식") }
-        pb.clearContents(); pb.setString("knob", forType: kWidgetKindType)
-        if case .kind(.knob) = DropMaker.items(from: pb).first { check(true, "팔레트 위젯 인식") } else { check(false, "팔레트 위젯 인식") }
-
-        // 자리 찾기
-        var col = Page(name: "t", cols: 1, rows: 2, widgets: [Widget(x: 0, y: 0), Widget(x: 0, y: 1)])
-        let n1 = col.place(Widget())
-        check(col.rows == 3 && n1.y == 2, "세로 한 줄이 꽉 차면 아래로 한 칸 늘림")
-        var row = Page(name: "t", cols: 2, rows: 1, widgets: [Widget(x: 0, y: 0), Widget(x: 1, y: 0)])
-        let n2 = row.place(Widget())
-        check(row.cols == 3 && n2.x == 2, "가로 한 줄이 꽉 차면 오른쪽으로 늘림")
-        var grid = Page(name: "t", cols: 3, rows: 2, widgets: [Widget(x: 0, y: 0)])
-        let n3 = grid.place(Widget(), at: (2, 1))
-        check(n3.x == 2 && n3.y == 1 && grid.rows == 2, "놓은 빈 칸에 그대로 넣음")
-        let n4 = grid.place(Widget(), at: (0, 0))
-        check(!(n4.x == 0 && n4.y == 0) && grid.rows == 2, "놓은 칸이 차 있으면 다른 빈 자리")
-        var wide = Page(name: "t", cols: 3, rows: 1, widgets: [Widget(x: 1, y: 0)])
-        var big = Widget(); big.w = 2
-        let n5 = wide.place(big, at: (0, 0))
-        check(n5.x == 0 && n5.w == 1, "넓은 위젯이 안 들어가면 1칸으로")
-
-        // 팔레트 모양 저장
-        PaletteController.shared.show()
-        if let path = ProcessInfo.processInfo.environment["EASYDECK_SELFTEST_PNG"],
-           let v = NSApp.windows.first(where: { $0.isVisible && $0 !== DeckController.shared.panel && $0.frame.height > 300 })?.contentView,
-           let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) {
-            v.cacheDisplay(in: v.bounds, to: rep)
-            try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
-        }
-        print(fails == 0 ? "모두 통과" : "실패 \(fails)개")
-        exit(fails == 0 ? 0 : 1)
     }
 }

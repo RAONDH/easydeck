@@ -15,14 +15,18 @@ namespace EasyDeck
             try
             {
                 int i = 0;
-                var v = Value(s, ref i);
+                var v = Value(s, ref i, 0);
                 Ws(s, ref i);
                 if (i < s.Length) throw new FormatException("JSON 뒤에 남는 글자가 있습니다 (위치 " + i + ")");
                 return v;
             }
             catch (IndexOutOfRangeException) { throw new FormatException("JSON이 중간에 끝났습니다"); }
             catch (ArgumentOutOfRangeException) { throw new FormatException("JSON이 중간에 끝났습니다"); }
+            catch (OverflowException) { throw new FormatException("JSON 숫자가 너무 큽니다"); }
         }
+
+        /// 겹침 깊이 한도: 넘으면 FormatException (깊게 겹친 파일로 스택이 넘쳐 프로그램이 꺼지지 않게)
+        public const int MaxDepth = 64;
 
         static void Ws(string s, ref int i)
         {
@@ -36,10 +40,12 @@ namespace EasyDeck
             i++;
         }
 
-        static object Value(string s, ref int i)
+        static object Value(string s, ref int i, int depth)
         {
             Ws(s, ref i);
             char c = s[i];
+            if ((c == '{' || c == '[') && depth >= MaxDepth)
+                throw new FormatException("JSON이 너무 깊게 겹쳐 있습니다 (" + MaxDepth + "단계 넘음)");
             switch (c)
             {
                 case '{':
@@ -53,7 +59,7 @@ namespace EasyDeck
                             Ws(s, ref i);
                             string k = Str(s, ref i);
                             Expect(s, ref i, ':');
-                            d[k] = Value(s, ref i);
+                            d[k] = Value(s, ref i, depth + 1);
                             Ws(s, ref i);
                             if (s[i] == ',') { i++; continue; }
                             Expect(s, ref i, '}');
@@ -68,7 +74,7 @@ namespace EasyDeck
                         if (s[i] == ']') { i++; return l; }
                         while (true)
                         {
-                            l.Add(Value(s, ref i));
+                            l.Add(Value(s, ref i, depth + 1));
                             Ws(s, ref i);
                             if (s[i] == ',') { i++; continue; }
                             Expect(s, ref i, ']');
@@ -85,7 +91,10 @@ namespace EasyDeck
                         int st = i;
                         while (i < s.Length && "+-0123456789.eE".IndexOf(s[i]) >= 0) i++;
                         if (st == i) throw new FormatException("알 수 없는 글자 '" + c + "' (위치 " + i + ")");
-                        return double.Parse(s.Substring(st, i - st), NumberStyles.Float, CultureInfo.InvariantCulture);
+                        if (!double.TryParse(s.Substring(st, i - st), NumberStyles.Float, CultureInfo.InvariantCulture, out var num)
+                            || double.IsInfinity(num) || double.IsNaN(num))
+                            throw new FormatException("잘못된 숫자 (위치 " + st + ")");
+                        return num;
                     }
             }
         }
@@ -117,9 +126,14 @@ namespace EasyDeck
                     case 'b': sb.Append('\b'); break;
                     case 'f': sb.Append('\f'); break;
                     case 'u':
-                        sb.Append((char)Convert.ToInt32(s.Substring(i, 4), 16));
-                        i += 4;
-                        break;
+                        {
+                            var hex = s.Substring(i, 4);
+                            if (!int.TryParse(hex, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var code))
+                                throw new FormatException("잘못된 \\u 글자 '" + hex + "' (위치 " + i + ")");
+                            sb.Append((char)code);
+                            i += 4;
+                            break;
+                        }
                     default: sb.Append(e); break;
                 }
             }
@@ -223,7 +237,7 @@ namespace EasyDeck
             => d.TryGetValue(k, out var v) && v is double x ? x : (double?)null;
 
         public static int I(Dictionary<string, object> d, string k, int def)
-            => d.TryGetValue(k, out var v) && v is double x ? (int)Math.Round(x) : def;
+            => d.TryGetValue(k, out var v) && v is double x ? (int)Math.Round(Math.Max(int.MinValue, Math.Min(int.MaxValue, x))) : def;
 
         public static bool B(Dictionary<string, object> d, string k, bool def)
             => d.TryGetValue(k, out var v) && v is bool b ? b : def;

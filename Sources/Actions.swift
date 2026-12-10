@@ -58,7 +58,7 @@ enum ActionRunner {
     static func run(_ script: String?, vars: [String: String] = [:]) {
         guard let script = script, !script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         DispatchQueue.global(qos: .userInitiated).async {
-            for raw in script.components(separatedBy: .newlines) {
+            for raw in lines(script) {
                 var line = raw.trimmingCharacters(in: .whitespaces)
                 if line.isEmpty || line.hasPrefix("#") { continue }
                 for (k, v) in vars { line = line.replacingOccurrences(of: "{\(k)}", with: v) }
@@ -71,6 +71,23 @@ enum ActionRunner {
                 }
             }
         }
+    }
+
+    /// 동작 줄 나누기: \n·\r 만 줄바꿈으로 봄 (U+2028 같은 보이지 않는 줄바꿈으로 명령을 끼워 넣지 못하게).
+    /// 실행과 가져오기 검사가 꼭 같은 규칙을 쓰도록 이 함수 하나만 씀
+    static func lines(_ script: String) -> [String] {
+        script.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+            .components(separatedBy: "\n")
+    }
+
+    /// 한 줄 동작에 넣는 값: 줄바꿈·제어 문자·보이지 않는 줄 구분 문자를 없앰
+    static func oneLine(_ s: String) -> String {
+        String(String.UnicodeScalarView(s.unicodeScalars.filter { !isLineBreakOrControl($0) }))
+            .trimmingCharacters(in: .whitespaces)
+    }
+
+    static func isLineBreakOrControl(_ u: Unicode.Scalar) -> Bool {
+        CharacterSet.controlCharacters.contains(u) || CharacterSet.newlines.contains(u)
     }
 
     enum Risk { case safe, input, runsCode }
@@ -181,10 +198,13 @@ enum ActionRunner {
     }
 
     static func open(_ target: String) throws {
-        let t = (target as NSString).expandingTildeInPath
+        var t = (target as NSString).expandingTildeInPath
+        // file:// 주소는 경로로 바꿔 아래 네트워크 검사를 함께 받게 함
+        if t.lowercased().hasPrefix("file:"), let u = URL(string: t), u.isFileURL { t = u.path }
         if t.contains("://"), let url = URL(string: t) {
             NSWorkspace.shared.open(url); return
         }
+        if t.hasPrefix("/"), let why = networkFileRefusal(t) { throw Failure(description: why) }
         if FileManager.default.fileExists(atPath: t) {
             NSWorkspace.shared.open(URL(fileURLWithPath: t)); return
         }
@@ -199,6 +219,31 @@ enum ActionRunner {
         p.arguments = ["-a", t]
         try p.run(); p.waitUntilExit()
         if p.terminationStatus != 0 { throw Failure(description: "열 수 없음: \(target)") }
+    }
+
+    /// 네트워크(공유 폴더)에 있는 파일은 열지 않음: 격리 표시가 없어 확인 없이 실행될 수 있음. 폴더는 열어 줌
+    /// 네트워크 경로 판단 (자체 점검에서는 임시 폴더를 네트워크로 흉내 내려고 바꿔 끼움)
+    static var isNetwork: (String) -> Bool = isNetworkPath
+
+    static func networkFileRefusal(_ path: String) -> String? {
+        guard isNetwork(path) else { return nil }
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue,
+           !["app", "bundle", "workflow", "action", "prefpane", "pkg", "mpkg"].contains((path as NSString).pathExtension.lowercased()) {
+            return nil
+        }
+        return "네트워크에 있는 파일은 열지 않습니다 (폴더만 열 수 있음): \(path)"
+    }
+
+    /// /net, /Network 아래이거나 로컬이 아닌 볼륨(SMB·AFP·NFS 등)에 있는 경로
+    static func isNetworkPath(_ path: String) -> Bool {
+        let p = (path as NSString).standardizingPath
+        if p == "/net" || p.hasPrefix("/net/") || p == "/Network" || p.hasPrefix("/Network/") { return true }
+        // 아직 없는 경로는 있는 가장 가까운 상위 폴더로 판단
+        var u = URL(fileURLWithPath: p)
+        while !FileManager.default.fileExists(atPath: u.path), u.path != "/" { u.deleteLastPathComponent() }
+        if let local = try? u.resourceValues(forKeys: [.volumeIsLocalKey]).volumeIsLocal { return !local }
+        return false
     }
 
     static func shell(_ cmd: String) {

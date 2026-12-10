@@ -21,6 +21,17 @@ extension KeyedDecodingContainer {
     func v<T: Decodable>(_ key: K, _ def: T) -> T {
         (try? decodeIfPresent(T.self, forKey: key)) ?? def
     }
+    /// 범위를 벗어난 값은 범위 안으로 (가져온·직접 고친 프로필의 0·아주 큰 값으로 앱이 죽지 않게)
+    func v<T: Decodable & Comparable>(_ key: K, _ def: T, _ r: ClosedRange<T>) -> T {
+        min(max((try? decodeIfPresent(T.self, forKey: key)) ?? def, r.lowerBound), r.upperBound)
+    }
+}
+
+/// 프로필 값의 허용 범위
+enum Limits {
+    static let grid = 1...200          // 페이지 칸 수 (가로 한 줄 배치로 커질 수 있음)
+    static let pos = 0...1000          // 위젯 위치
+    static let duration = 1.0...604800 // 타이머 (최대 7일)
 }
 
 struct Widget: Codable, Identifiable, Equatable {
@@ -57,13 +68,14 @@ struct Widget: Codable, Identifiable, Equatable {
         let c = try d.container(keyedBy: CodingKeys.self)
         id = c.v(.id, UUID().uuidString)
         kind = c.v(.kind, .button)
-        x = c.v(.x, 0); y = c.v(.y, 0); w = max(1, c.v(.w, 1)); h = max(1, c.v(.h, 1))
+        x = c.v(.x, 0, Limits.pos); y = c.v(.y, 0, Limits.pos)
+        w = c.v(.w, 1, Limits.grid); h = c.v(.h, 1, Limits.grid)
         label = c.v(.label, ""); icon = c.v(.icon, "")
         color = c.v(.color, "#2C313C"); textColor = c.v(.textColor, "#FFFFFF")
         actions = c.v(.actions, [:]); hotkey = c.v(.hotkey, "")
-        isOn = c.v(.isOn, false); value = c.v(.value, 50); bind = c.v(.bind, "")
+        isOn = c.v(.isOn, false); value = c.v(.value, 50, 0...100); bind = c.v(.bind, "")
         infinite = c.v(.infinite, true); vertical = c.v(.vertical, false)
-        duration = c.v(.duration, 300)
+        duration = c.v(.duration, 300, Limits.duration)
     }
 
     var rect: (x: Int, y: Int, w: Int, h: Int) { (x, y, w, h) }
@@ -86,7 +98,7 @@ struct Page: Codable, Identifiable, Equatable {
     init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
         id = c.v(.id, UUID().uuidString); name = c.v(.name, "페이지")
-        cols = max(1, c.v(.cols, 5)); rows = max(1, c.v(.rows, 3))
+        cols = c.v(.cols, 5, Limits.grid); rows = c.v(.rows, 3, Limits.grid)
         widgets = c.v(.widgets, []); apps = c.v(.apps, [])
     }
 }
@@ -145,8 +157,8 @@ struct Settings: Codable, Equatable {
     }
     init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
-        cellSize = c.v(.cellSize, 76); gap = c.v(.gap, 8); fontScale = c.v(.fontScale, 1.0)
-        idleOpacity = c.v(.idleOpacity, 0.55); alwaysOnTop = c.v(.alwaysOnTop, true)
+        cellSize = c.v(.cellSize, 76, 40...180); gap = c.v(.gap, 8, 0...40); fontScale = c.v(.fontScale, 1.0, 0.3...3)
+        idleOpacity = c.v(.idleOpacity, 0.55, 0.05...1); alwaysOnTop = c.v(.alwaysOnTop, true)
         locked = c.v(.locked, false); hotkey = c.v(.hotkey, "opt+cmd+d")
         autoSwitch = c.v(.autoSwitch, true)
         frameX = try? c.decodeIfPresent(Double.self, forKey: .frameX)
@@ -223,6 +235,77 @@ struct Profile: Codable, Equatable {
     }
 }
 
+// MARK: - 편집 창 내용 합치기
+//
+// 편집 창은 열 때 받은 사본을 고칩니다. 창이 열린 동안 덱에서 바뀐 것(버튼 추가·이동·크기 조절·음량 값 등)을
+// 지우지 않도록, 창에서 실제로 고친 값만 지금 값 위에 덮어씁니다.
+
+/// 창에서 고쳤으면 고친 값, 아니면 지금 값
+@inline(__always) func pick<T: Equatable>(_ edited: T, _ original: T, _ current: T) -> T {
+    edited != original ? edited : current
+}
+
+extension Widget {
+    static func merge(edited e: Widget, original o: Widget, current c: Widget) -> Widget {
+        var w = c
+        w.kind = pick(e.kind, o.kind, c.kind)
+        w.x = pick(e.x, o.x, c.x); w.y = pick(e.y, o.y, c.y)
+        w.w = pick(e.w, o.w, c.w); w.h = pick(e.h, o.h, c.h)
+        w.label = pick(e.label, o.label, c.label); w.icon = pick(e.icon, o.icon, c.icon)
+        w.color = pick(e.color, o.color, c.color); w.textColor = pick(e.textColor, o.textColor, c.textColor)
+        w.actions = pick(e.actions, o.actions, c.actions); w.hotkey = pick(e.hotkey, o.hotkey, c.hotkey)
+        w.isOn = pick(e.isOn, o.isOn, c.isOn); w.value = pick(e.value, o.value, c.value)
+        w.bind = pick(e.bind, o.bind, c.bind); w.infinite = pick(e.infinite, o.infinite, c.infinite)
+        w.vertical = pick(e.vertical, o.vertical, c.vertical); w.duration = pick(e.duration, o.duration, c.duration)
+        return w
+    }
+}
+
+extension Profile {
+    /// 설정 창의 사본(edited)을, 창을 열 때의 내용(original)과 비교해 지금 프로필(current)에 합침
+    static func merge(edited e: Profile, original o: Profile, current c: Profile) -> Profile {
+        var r = c
+        let es = e.settings, os = o.settings, cs = c.settings
+        r.settings.cellSize = pick(es.cellSize, os.cellSize, cs.cellSize)
+        r.settings.gap = pick(es.gap, os.gap, cs.gap)
+        r.settings.fontScale = pick(es.fontScale, os.fontScale, cs.fontScale)
+        r.settings.idleOpacity = pick(es.idleOpacity, os.idleOpacity, cs.idleOpacity)
+        r.settings.alwaysOnTop = pick(es.alwaysOnTop, os.alwaysOnTop, cs.alwaysOnTop)
+        r.settings.locked = pick(es.locked, os.locked, cs.locked)
+        r.settings.hotkey = pick(es.hotkey, os.hotkey, cs.hotkey)
+        r.settings.autoSwitch = pick(es.autoSwitch, os.autoSwitch, cs.autoSwitch)
+        // 덱 위치(frameX/Y)는 늘 지금 값
+
+        r.pages = e.pages.map { ep in
+            guard let cp = c.pages.first(where: { $0.id == ep.id }),
+                  let op = o.pages.first(where: { $0.id == ep.id }) else { return ep }   // 창에서 새로 만든 페이지
+            var p = cp
+            p.name = pick(ep.name, op.name, cp.name)
+            p.cols = pick(ep.cols, op.cols, cp.cols); p.rows = pick(ep.rows, op.rows, cp.rows)
+            p.apps = pick(ep.apps, op.apps, cp.apps)
+            if ep.widgets != op.widgets {
+                // 창에서 배치를 바꿨으면 그 배치를 쓰되, 그사이 덱에서 바뀐 위젯 내용은 살리고 새로 추가된 위젯은 빈 자리에 넣음
+                var page = p
+                page.widgets = ep.widgets.compactMap { ew in
+                    guard let cw = cp.widgets.first(where: { $0.id == ew.id }) else {
+                        return op.widgets.contains(where: { $0.id == ew.id }) ? nil : ew   // 덱에서 지운 위젯은 되살리지 않음
+                    }
+                    let ow = op.widgets.first(where: { $0.id == ew.id }) ?? ew
+                    return Widget.merge(edited: ew, original: ow, current: cw)
+                }
+                for cw in cp.widgets where !op.widgets.contains(where: { $0.id == cw.id }) {
+                    _ = page.place(cw, at: (cw.x, cw.y))
+                }
+                p = page
+            }
+            return p
+        }
+        if r.pages.isEmpty { r.pages = [Page(name: "기본")] }
+        r.currentPage = min(max(0, c.currentPage), r.pages.count - 1)
+        return r
+    }
+}
+
 // MARK: - 색상
 
 extension NSColor {
@@ -266,8 +349,7 @@ final class Store: ObservableObject {
     private var lastWritten: Data?
 
     private init() {
-        dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("EasyDeck", isDirectory: true)
+        dir = DataDir.url
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(at: dir.appendingPathComponent("icons"), withIntermediateDirectories: true)
         profile = Profile.makeDefault()
@@ -276,15 +358,30 @@ final class Store: ObservableObject {
                 profile = try JSONDecoder().decode(Profile.self, from: data)
                 lastWritten = data
             } catch {
-                let bad = dir.appendingPathComponent("profile.broken-\(Int(Date().timeIntervalSince1970)).json")
-                try? FileManager.default.copyItem(at: fileURL, to: bad)
-                Log.write("profile.json 읽기 실패, 기본값 사용 (원본은 \(bad.lastPathComponent)로 보관): \(error)")
-                saveNow()
+                let bad = brokenCopy()
+                Log.write("profile.json 읽기 실패, 기본값 사용 (원본은 \(bad ?? "보관 실패")로 보관): \(error)")
+                if bad != nil { saveNow() }   // 보관하지 못했으면 원본을 덮어쓰지 않음
             }
-        } else {
+        } else if !FileManager.default.fileExists(atPath: fileURL.path) {
             saveNow()
+        } else {
+            // 파일은 있는데 읽지 못함(권한·iCloud 미다운로드 등): 덮어쓰지 않고 보관부터
+            Log.write("profile.json 을 읽지 못함 – 덮어쓰지 않음")
+            if brokenCopy() != nil { saveNow() }
         }
         startWatching()
+    }
+
+    /// 깨진 profile.json 을 profile.broken-<시각>.json 으로 복사하고 그 이름을 돌려줌 (실패하면 nil)
+    @discardableResult
+    func brokenCopy() -> String? {
+        let f = DateFormatter(); f.dateFormat = "yyyyMMdd-HHmmss"
+        var name = "profile.broken-\(f.string(from: Date())).json", n = 1
+        while FileManager.default.fileExists(atPath: dir.appendingPathComponent(name).path) {
+            n += 1; name = "profile.broken-\(f.string(from: Date()))-\(n).json"
+        }
+        do { try FileManager.default.copyItem(at: fileURL, to: dir.appendingPathComponent(name)); return name }
+        catch { return nil }
     }
 
     var page: Page { profile.pages[profile.currentPage] }
@@ -386,19 +483,33 @@ final class Store: ObservableObject {
             Log.write("profile.json 변경 감지 → 다시 불러옴")
             Toast.show("설정 파일을 다시 불러왔습니다")
         } catch {
-            Log.write("profile.json 형식 오류: \(error)")
-            Toast.show("profile.json 형식 오류 – 로그 확인")
+            // 곧 앱이 저장하면서 덮어쓰므로, 고치던 파일을 따로 보관
+            let bad = brokenCopy()
+            Log.write("profile.json 형식 오류 (고치던 파일은 \(bad ?? "보관 실패")로 보관): \(error)")
+            Toast.show("profile.json 형식 오류 – 고치던 파일은 \(bad ?? "보관하지 못함")에 보관했습니다")
         }
         startWatching()
     }
+}
+
+// MARK: - 자료 폴더
+
+/// 보통은 ~/Library/Application Support/EasyDeck. 자체 점검은 EASYDECK_DATA_DIR 로 임시 폴더를 써서 실제 자료를 건드리지 않음
+enum DataDir {
+    static let url: URL = {
+        if let d = ProcessInfo.processInfo.environment["EASYDECK_DATA_DIR"], !d.isEmpty {
+            return URL(fileURLWithPath: d, isDirectory: true)
+        }
+        return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("EasyDeck", isDirectory: true)
+    }()
 }
 
 // MARK: - 로그
 
 enum Log {
     private static let q = DispatchQueue(label: "easydeck.log")
-    private static let url = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        .appendingPathComponent("EasyDeck/EasyDeck.log")
+    private static let url = DataDir.url.appendingPathComponent("EasyDeck.log")
     static func write(_ s: String) {
         let line = "[\(ISO8601DateFormatter().string(from: Date()))] \(s)\n"
         q.async {

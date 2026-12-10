@@ -291,7 +291,9 @@ struct InspectorView: View {
         }
         if w.duration != m.original.duration { DeckController.shared.timers[w.id] = nil }
         IconCache.images[w.icon] = nil
-        Store.shared.updateWidget(w.id) { $0 = w }
+        // 창에서 고친 값만 반영 (창이 열린 동안 덱에서 바뀐 위치·값·토글 상태는 그대로)
+        let original = m.original
+        Store.shared.updateWidget(w.id) { $0 = Widget.merge(edited: w, original: original, current: $0) }
         close()
     }
 }
@@ -311,12 +313,21 @@ struct PreviewIcon: NSViewRepresentable {
 // MARK: - 설정 창
 
 final class SettingsModel: ObservableObject {
-    @Published var p: Profile
-    @Published var selected = 0
+    /// 창에서 고치는 사본. 바뀌면(가져오기·초기화 등) 고른 페이지 번호도 범위 안으로 맞춤
+    @Published var p: Profile { didSet { clampSelected() } }
+    @Published var selected = 0 { didSet { if !p.pages.indices.contains(selected) { clampSelected() } } }
+    /// 창을 열 때(또는 가져오기·초기화 직후)의 내용: '적용' 때 무엇을 고쳤는지 비교용
+    var original: Profile
+    private func clampSelected() {
+        let s = min(max(0, selected), max(0, p.pages.count - 1))
+        if s != selected { selected = s }
+    }
+    /// 가져오기·초기화처럼 프로필 전체가 바뀌었을 때
+    func reload(_ profile: Profile) { original = profile; p = profile }
     @Published var launchAtLogin = LoginItem.enabled {
         didSet { if launchAtLogin != LoginItem.enabled { LoginItem.set(launchAtLogin) } }
     }
-    init() { p = Store.shared.profile }
+    init() { p = Store.shared.profile; original = Store.shared.profile }
 }
 
 struct SettingsView: View {
@@ -338,7 +349,7 @@ struct SettingsView: View {
                     Button("프로필 가져오기…") { importProfile() }
                     Divider()
                     Button("기본 배치로 되돌리기 (현재 배치는 백업)") {
-                        Store.shared.resetToDefault(); m.p = Store.shared.profile
+                        Store.shared.resetToDefault(); m.reload(Store.shared.profile)
                     }
                 }.frame(width: 160)
                 Spacer()
@@ -401,12 +412,13 @@ struct SettingsView: View {
                 HStack {
                     Button { m.p.pages.append(Page(name: "새 페이지")); m.selected = m.p.pages.count - 1 } label: { Image(systemName: "plus") }
                     Button {
-                        guard m.p.pages.count > 1 else { return }
+                        guard m.p.pages.count > 1, m.p.pages.indices.contains(m.selected) else { return }
                         m.p.pages.remove(at: m.selected); m.selected = max(0, m.selected - 1)
                     } label: { Image(systemName: "minus") }
                     Button { move(-1) } label: { Image(systemName: "arrow.up") }
                     Button { move(1) } label: { Image(systemName: "arrow.down") }
                     Button {
+                        guard m.p.pages.indices.contains(m.selected) else { return }
                         var c = m.p.pages[m.selected]; c.id = UUID().uuidString; c.name += " 사본"
                         c.widgets = c.widgets.map { var w = $0; w.id = UUID().uuidString; return w }
                         m.p.pages.insert(c, at: m.selected + 1); m.selected += 1
@@ -472,12 +484,14 @@ struct SettingsView: View {
         let p = NSOpenPanel()
         p.allowedContentTypes = [.application]
         p.directoryURL = URL(fileURLWithPath: "/Applications")
-        guard p.runModal() == .OK, let url = p.url, let bid = Bundle(url: url)?.bundleIdentifier else { return }
+        guard p.runModal() == .OK, let url = p.url, let bid = Bundle(url: url)?.bundleIdentifier,
+              m.p.pages.indices.contains(m.selected) else { return }
         if !m.p.pages[m.selected].apps.contains(bid) { m.p.pages[m.selected].apps.append(bid) }
     }
 
     private func apply() {
-        var p = m.p
+        // 창에서 고친 것만 지금 프로필에 합침 (창이 열린 동안 덱에서 한 작업을 지우지 않음)
+        var p = Profile.merge(edited: m.p, original: m.original, current: Store.shared.profile)
         for i in p.pages.indices {
             let cols = p.pages[i].cols, rows = p.pages[i].rows
             for j in p.pages[i].widgets.indices {
@@ -487,9 +501,8 @@ struct SettingsView: View {
                 p.pages[i].widgets[j] = w
             }
         }
-        // 현재 페이지 유지 (설정 창이 열린 동안 바뀌었을 수 있음)
-        p.currentPage = min(Store.shared.profile.currentPage, p.pages.count - 1)
         Store.shared.mutate { $0 = p }
+        m.reload(Store.shared.profile)
     }
 
     private func exportProfile() {
@@ -511,7 +524,7 @@ struct SettingsView: View {
             guard confirmRiskyImport(p) else { return }
             Store.shared.backup(suffix: "before-import")
             Store.shared.replaceProfile(p)
-            m.p = p
+            m.reload(Store.shared.profile)
         } catch {
             NSAlert(error: error).runModal()
         }
@@ -534,7 +547,7 @@ func confirmRiskyImport(_ p: Profile) -> Bool {
             let name = "[\(clean(page.name, max: 30))] \(clean(w.label.isEmpty ? w.kind.title : w.label, max: 30))"
             if !w.hotkey.isEmpty { other.append("\(name) — 전역 단축키 \(clean(Keys.pretty(w.hotkey), max: 30))") }
             for (_, script) in w.actions.sorted(by: { $0.key < $1.key }) {
-                for raw in script.components(separatedBy: .newlines) {
+                for raw in ActionRunner.lines(script) {
                     let line = raw.trimmingCharacters(in: .whitespaces)
                     if line.isEmpty || line.hasPrefix("#") { continue }
                     switch ActionRunner.risk(of: ActionRunner.split(line).0) {
